@@ -7,7 +7,7 @@
     "publish": "node greasyfork-publisher.js",
     "submit": "node greasyfork-command.js submit",
     "cancel": "node greasyfork-command.js cancel",
-    "check": "node --check greasyfork-publisher.js && node --check greasyfork-command.js"
+    "check": "node --check automation-paths.js && node --check greasyfork-publisher.js && node --check greasyfork-command.js"
   },
   "keywords": [
     "greasyfork",

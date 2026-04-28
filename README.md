@@ -24,6 +24,14 @@ Ignored by Git:
 
 That means Edge profiles, cookies, session exports, status files, and command files stay local on your machine and are not part of the repository.
 
+By default, local runtime data is stored outside the repository at:
+
+```text
+%LOCALAPPDATA%\GreasyForkPublisher\automation
+```
+
+You can override that location with the `GREASYFORK_PUBLISHER_HOME` environment variable.
+
 ## Requirements
 
 - Windows
@@ -86,6 +94,12 @@ Local files are kept under `.automation/`:
 - `sessions/<profile>.json` for the exported session backup
 - `status/<script>.json` for the latest run state
 - `commands/<script>.txt` for submit or cancel signals
+
+Under the default configuration, that means:
+
+```text
+%LOCALAPPDATA%\GreasyForkPublisher\automation
+```
 
 If Greasy Fork expires your session, you usually only need to log in once again in the opened Edge window. The refreshed session is then saved for the next run.
 

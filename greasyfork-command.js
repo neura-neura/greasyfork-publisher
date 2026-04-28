@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
+const { AUTOMATION_DIR } = require('./automation-paths');
 
-const AUTOMATION_DIR = path.join(__dirname, '.automation');
 const STATUS_DIR = path.join(AUTOMATION_DIR, 'status');
 
 function getLatestStatusFile() {

@@ -1,11 +1,11 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
+const { AUTOMATION_DIR, LEGACY_AUTOMATION_DIR } = require('./automation-paths');
 
 const EDGE_USER_DATA_DIR = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'User Data');
-const AUTOMATION_DIR = path.join(__dirname, '.automation');
-const LEGACY_PROFILE_DIR = path.join(AUTOMATION_DIR, 'edge-greasyfork-profile');
-const LEGACY_SESSION_PATH = path.join(AUTOMATION_DIR, 'greasyfork-session.json');
+const LEGACY_PROFILE_DIR = path.join(LEGACY_AUTOMATION_DIR, 'edge-greasyfork-profile');
+const LEGACY_SESSION_PATH = path.join(LEGACY_AUTOMATION_DIR, 'greasyfork-session.json');
 const NEW_SCRIPT_URL = 'https://greasyfork.org/en/script_versions/new';
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const COMMAND_TIMEOUT_MS = 20 * 60 * 1000;
@@ -175,6 +175,15 @@ function buildAdditionalInfoMarkdown(metadata) {
 
 function ensureDir(pathToCreate) {
   fs.mkdirSync(pathToCreate, { recursive: true });
+}
+
+function migrateLegacyAutomationDir() {
+  if (!fs.existsSync(LEGACY_AUTOMATION_DIR) || fs.existsSync(AUTOMATION_DIR)) {
+    return;
+  }
+
+  ensureDir(path.dirname(AUTOMATION_DIR));
+  fs.cpSync(LEGACY_AUTOMATION_DIR, AUTOMATION_DIR, { recursive: true });
 }
 
 function writeStatus(config, status) {
@@ -463,6 +472,7 @@ async function waitForCommand(config, page) {
 }
 
 async function main() {
+  migrateLegacyAutomationDir();
   ensureDir(AUTOMATION_DIR);
   const config = resolveConfig(parseArgs(process.argv.slice(2)));
 
