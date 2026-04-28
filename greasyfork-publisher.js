@@ -403,9 +403,32 @@ async function fillForm(config, page) {
     await localeSelect.selectOption('en').catch(() => {});
   }
 
-  const descriptionField = page.locator('textarea[name="script_version[additional_info]"]');
-  if ((await descriptionField.count()) > 0) {
-    await descriptionField.fill(getAdditionalInfo(config));
+  const visibleLocaleSelects = page.locator('select[name="locale"]');
+  const visibleLocaleCount = await visibleLocaleSelects.count();
+  for (let index = 0; index < visibleLocaleCount; index += 1) {
+    await visibleLocaleSelects.nth(index).selectOption('en').catch(() => {});
+  }
+
+  const scriptLocaleSelect = page.locator('select[name="script[locale_id]"]');
+  if ((await scriptLocaleSelect.count()) > 0) {
+    const options = await scriptLocaleSelect.locator('option').evaluateAll((nodes) =>
+      nodes.map((node) => ({ value: node.value, text: node.textContent || '' }))
+    );
+    const englishOption = options.find(
+      (option) => /\(en\)/i.test(option.text) || /\bEnglish\b/i.test(option.text) || /\bIngl[eé]s\b/i.test(option.text)
+    );
+    if (englishOption) {
+      await scriptLocaleSelect.selectOption(englishOption.value).catch(() => {});
+    }
+  }
+
+  const additionalInfo = getAdditionalInfo(config);
+
+  const markdownRadio = page.locator(
+    'input[type="radio"][value="markdown"], input[type="radio"][id*="markdown"], input[type="radio"][name*="markup"][value*="markdown"]'
+  );
+  if ((await markdownRadio.count()) > 0) {
+    await markdownRadio.first().check().catch(() => {});
   }
 
   const markupSelect = page.locator(
@@ -421,6 +444,133 @@ async function fillForm(config, page) {
     if (markdownOption) {
       await markupSelect.selectOption(markdownOption.value).catch(() => {});
     }
+  }
+
+  const descriptionField = page.locator(
+    [
+      'textarea[name="script_version[additional_info]"]',
+      'textarea[name="script_version[additional_info][0][attribute_value]"]',
+      'textarea[name*="[additional_info]"]',
+      'textarea[id*="additional-info"]',
+      '.CodeMirror textarea',
+      '.cm-content[contenteditable="true"]',
+    ].join(', ')
+  );
+
+  if ((await descriptionField.count()) > 0) {
+    const field = descriptionField.first();
+    await field.fill(additionalInfo).catch(async () => {
+      await field.click().catch(() => {});
+      await page.keyboard.press('Control+A').catch(() => {});
+      await page.keyboard.type(additionalInfo, { delay: 1 }).catch(() => {});
+    });
+  }
+
+  await page.evaluate((value) => {
+    const selectors = [
+      'textarea[name="script_version[additional_info]"]',
+      'textarea[name="script_version[additional_info][0][attribute_value]"]',
+      'textarea[name*="[additional_info]"]',
+      'textarea[id*="additional-info"]',
+    ];
+
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      if (!element) {
+        continue;
+      }
+
+      element.value = value;
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    const editable = document.querySelector('.cm-content[contenteditable="true"]');
+    if (editable) {
+      editable.textContent = value;
+      editable.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    const visibleTextareas = Array.from(document.querySelectorAll('textarea')).filter((element) => {
+      if (!(element instanceof HTMLTextAreaElement)) {
+        return false;
+      }
+
+      const style = window.getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+    });
+
+    const candidate = visibleTextareas.find((element) => !/script_version\[code\]/.test(element.name)) || visibleTextareas.at(-1);
+    if (candidate) {
+      candidate.value = value;
+      candidate.dispatchEvent(new Event('input', { bubbles: true }));
+      candidate.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }, additionalInfo);
+
+  const contentState = await page.evaluate(() => {
+    const selectors = [
+      'textarea[name="script_version[additional_info]"]',
+      'textarea[name*="[additional_info]"]',
+      'textarea[id*="additional-info"]',
+    ];
+
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      if (element && 'value' in element) {
+        return String(element.value || '');
+      }
+    }
+
+    const visibleTextareas = Array.from(document.querySelectorAll('textarea')).filter((element) => {
+      const style = window.getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+    });
+
+    const candidate = visibleTextareas.find((element) => !/script_version\[code\]/.test(element.name)) || visibleTextareas.at(-1);
+    if (candidate && 'value' in candidate) {
+      return String(candidate.value || '');
+    }
+
+    const editable = document.querySelector('.cm-content[contenteditable="true"]');
+    return editable ? String(editable.textContent || '') : '';
+  });
+
+  if (!contentState.trim()) {
+    throw new Error('Additional information could not be populated.');
+  }
+}
+
+async function clickVisibleSubmit(page) {
+  const submitted = await page.evaluate(() => {
+    const candidates = Array.from(document.querySelectorAll('input[type="submit"], button[type="submit"]'));
+    const visible = candidates.filter((element) => {
+      const style = window.getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+    });
+
+    const scored = visible
+      .map((element) => {
+        const label = (element.textContent || element.getAttribute('value') || element.getAttribute('aria-label') || '').trim();
+        const score = /publish|post|create|save|submit|publicar|guardar|crear/i.test(label) ? 10 : 0;
+        return { element, label, score };
+      })
+      .sort((left, right) => right.score - left.score);
+
+    const target = scored[0]?.element || visible[visible.length - 1];
+    if (!target) {
+      return false;
+    }
+
+    target.click();
+    return true;
+  });
+
+  if (!submitted) {
+    throw new Error('No visible submit button was found.');
   }
 }
 
@@ -440,7 +590,7 @@ async function waitForCommand(config, page) {
       fs.unlinkSync(config.commandPath);
 
       if (command === 'submit') {
-        await page.locator('input[type="submit"], button[type="submit"]').first().click();
+        await clickVisibleSubmit(page);
         await page.waitForLoadState('domcontentloaded', { timeout: 60000 }).catch(() => {});
         await saveSessionState(config, page.context());
         writeStatus(config, {
