@@ -1,0 +1,24 @@
+{
+  "name": "greasyfork-publisher",
+  "version": "1.0.0",
+  "description": "Reusable Playwright-based publisher for Greasy Fork userscripts with persistent Edge sessions.",
+  "main": "greasyfork-publisher.js",
+  "scripts": {
+    "publish": "node greasyfork-publisher.js",
+    "submit": "node greasyfork-command.js submit",
+    "cancel": "node greasyfork-command.js cancel",
+    "check": "node --check greasyfork-publisher.js && node --check greasyfork-command.js"
+  },
+  "keywords": [
+    "greasyfork",
+    "userscript",
+    "playwright",
+    "automation"
+  ],
+  "author": "neura-neura",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "playwright": "^1.59.1"
+  }
+}

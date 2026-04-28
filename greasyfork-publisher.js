@@ -1,0 +1,520 @@
+const fs = require('fs');
+const path = require('path');
+const { chromium } = require('playwright');
+
+const EDGE_USER_DATA_DIR = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'User Data');
+const AUTOMATION_DIR = path.join(__dirname, '.automation');
+const LEGACY_PROFILE_DIR = path.join(AUTOMATION_DIR, 'edge-greasyfork-profile');
+const LEGACY_SESSION_PATH = path.join(AUTOMATION_DIR, 'greasyfork-session.json');
+const NEW_SCRIPT_URL = 'https://greasyfork.org/en/script_versions/new';
+const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
+const COMMAND_TIMEOUT_MS = 20 * 60 * 1000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseArgs(argv) {
+  const args = {
+    profile: 'default',
+    script: null,
+    additionalInfo: null,
+  };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const value = argv[index];
+
+    if (value === '--script') {
+      args.script = argv[index + 1] || null;
+      index += 1;
+      continue;
+    }
+
+    if (value === '--additional-info') {
+      args.additionalInfo = argv[index + 1] || null;
+      index += 1;
+      continue;
+    }
+
+    if (value === '--profile') {
+      args.profile = argv[index + 1] || 'default';
+      index += 1;
+    }
+  }
+
+  if (!args.script) {
+    throw new Error('Missing required argument: --script <path-to-userscript>');
+  }
+
+  return args;
+}
+
+function slugify(value) {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'script';
+}
+
+function resolveConfig(rawArgs) {
+  const scriptPath = path.resolve(rawArgs.script);
+  if (!fs.existsSync(scriptPath)) {
+    throw new Error(`Userscript not found: ${scriptPath}`);
+  }
+
+  const scriptCode = fs.readFileSync(scriptPath, 'utf8');
+  const metadata = parseUserscriptMetadata(scriptCode);
+  const scriptSlug = slugify(path.basename(scriptPath, path.extname(scriptPath)));
+  const profileSlug = slugify(rawArgs.profile);
+  const additionalInfoPath = rawArgs.additionalInfo
+    ? path.resolve(rawArgs.additionalInfo)
+    : findDefaultAdditionalInfoPath(scriptPath);
+  const profileDir = path.join(AUTOMATION_DIR, 'profiles', profileSlug);
+  const profileSessionPath = path.join(AUTOMATION_DIR, 'sessions', `${profileSlug}.json`);
+  const statusPath = path.join(AUTOMATION_DIR, 'status', `${scriptSlug}.json`);
+  const commandPath = path.join(AUTOMATION_DIR, 'commands', `${scriptSlug}.txt`);
+
+  return {
+    scriptPath,
+    scriptCode,
+    scriptSlug,
+    metadata,
+    additionalInfoPath,
+    profileSlug,
+    profileDir,
+    profileSessionPath,
+    statusPath,
+    commandPath,
+  };
+}
+
+function parseUserscriptMetadata(code) {
+  const blockMatch = code.match(/\/\/ ==UserScript==([\s\S]*?)\/\/ ==\/UserScript==/);
+  const metadata = {};
+
+  if (!blockMatch) {
+    return metadata;
+  }
+
+  const lines = blockMatch[1].split(/\r?\n/);
+  for (const line of lines) {
+    const match = line.match(/^\s*\/\/\s*@([^\s]+)\s+(.+?)\s*$/);
+    if (!match) {
+      continue;
+    }
+
+    const [, key, value] = match;
+    if (!metadata[key]) {
+      metadata[key] = value;
+      continue;
+    }
+
+    if (!Array.isArray(metadata[key])) {
+      metadata[key] = [metadata[key]];
+    }
+
+    metadata[key].push(value);
+  }
+
+  return metadata;
+}
+
+function findDefaultAdditionalInfoPath(scriptPath) {
+  const directory = path.dirname(scriptPath);
+  const baseName = path.basename(scriptPath, path.extname(scriptPath));
+  const candidates = [
+    path.join(directory, `${baseName}.greasyfork.md`),
+    path.join(directory, `${baseName}.README.md`),
+    path.join(directory, `${baseName}.readme.md`),
+  ];
+
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+function buildAdditionalInfoMarkdown(metadata) {
+  const name = metadata.name || 'Userscript';
+  const description =
+    metadata.description || 'A userscript published through the reusable Greasy Fork automation flow.';
+  const homepageUrl = metadata.homepageURL || metadata.homepage || metadata.namespace || '';
+  const supportUrl = metadata.supportURL || '';
+  const version = metadata.version || 'Unspecified';
+  const matches = Array.isArray(metadata.match) ? metadata.match : metadata.match ? [metadata.match] : [];
+
+  const lines = [
+    '## Overview',
+    '',
+    description,
+    '',
+    '## Script Info',
+    '',
+    `- Name: ${name}`,
+    `- Version: ${version}`,
+  ];
+
+  if (matches.length > 0) {
+    lines.push(`- Match patterns: ${matches.join(', ')}`);
+  }
+
+  if (homepageUrl) {
+    lines.push(`- Homepage: ${homepageUrl}`);
+  }
+
+  if (supportUrl) {
+    lines.push(`- Support: ${supportUrl}`);
+  }
+
+  lines.push(
+    '',
+    '## Notes',
+    '',
+    '- This page was prepared automatically and can be customized with a companion `.greasyfork.md` file.'
+  );
+
+  return lines.join('\n');
+}
+
+function ensureDir(pathToCreate) {
+  fs.mkdirSync(pathToCreate, { recursive: true });
+}
+
+function writeStatus(config, status) {
+  ensureDir(path.dirname(config.statusPath));
+  fs.writeFileSync(
+    config.statusPath,
+    JSON.stringify(
+      {
+        updatedAt: new Date().toISOString(),
+        scriptPath: config.scriptPath,
+        scriptSlug: config.scriptSlug,
+        profile: config.profileSlug,
+        commandPath: config.commandPath,
+        ...status,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+}
+
+function copyFileIfPresent(sourceRoot, targetRoot, relativePath) {
+  const source = path.join(sourceRoot, relativePath);
+  if (!fs.existsSync(source)) {
+    return;
+  }
+
+  const target = path.join(targetRoot, relativePath);
+  ensureDir(path.dirname(target));
+  try {
+    fs.copyFileSync(source, target);
+  } catch (error) {
+    if (error && error.code === 'EBUSY') {
+      return;
+    }
+    throw error;
+  }
+}
+
+function bootstrapPersistentProfile(config) {
+  if (fs.existsSync(config.profileDir)) {
+    return;
+  }
+
+  if (fs.existsSync(LEGACY_PROFILE_DIR)) {
+    ensureDir(path.dirname(config.profileDir));
+    fs.cpSync(LEGACY_PROFILE_DIR, config.profileDir, { recursive: true });
+    return;
+  }
+
+  ensureDir(config.profileDir);
+
+  const filesToCopy = [
+    'Local State',
+    'Default\\Preferences',
+    'Default\\Secure Preferences',
+    'Default\\Cookies',
+    'Default\\Cookies-journal',
+    'Default\\Network\\Cookies',
+    'Default\\Network\\Cookies-journal',
+    'Default\\Web Data',
+    'Default\\Login Data',
+    'Default\\History',
+  ];
+
+  for (const relativePath of filesToCopy) {
+    copyFileIfPresent(EDGE_USER_DATA_DIR, config.profileDir, relativePath);
+  }
+}
+
+function readStoredSession(config) {
+  if (!fs.existsSync(config.profileSessionPath) && fs.existsSync(LEGACY_SESSION_PATH)) {
+    ensureDir(path.dirname(config.profileSessionPath));
+    fs.copyFileSync(LEGACY_SESSION_PATH, config.profileSessionPath);
+  }
+
+  if (!fs.existsSync(config.profileSessionPath)) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(fs.readFileSync(config.profileSessionPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function restoreStoredSession(config, context, page) {
+  const session = readStoredSession(config);
+  if (!session) {
+    return;
+  }
+
+  if (Array.isArray(session.cookies) && session.cookies.length > 0) {
+    await context.addCookies(session.cookies).catch(() => {});
+  }
+
+  if (Array.isArray(session.origins) && session.origins.length > 0) {
+    await page.addInitScript((origins) => {
+      const currentOrigin = window.location.origin;
+      const matchingOrigin = origins.find((origin) => origin.origin === currentOrigin);
+      if (!matchingOrigin || !Array.isArray(matchingOrigin.localStorage)) {
+        return;
+      }
+
+      for (const entry of matchingOrigin.localStorage) {
+        try {
+          window.localStorage.setItem(entry.name, entry.value);
+        } catch {
+          // Ignore browser-side storage errors.
+        }
+      }
+    }, session.origins).catch(() => {});
+  }
+}
+
+async function saveSessionState(config, context) {
+  ensureDir(path.dirname(config.profileSessionPath));
+  const storageState = await context.storageState();
+  fs.writeFileSync(
+    config.profileSessionPath,
+    JSON.stringify(
+      {
+        updatedAt: new Date().toISOString(),
+        ...storageState,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+}
+
+async function gotoWithRetries(page, url, attempts = 3) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      return;
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes('ERR_ABORTED') || attempt === attempts) {
+        throw error;
+      }
+      await sleep(1000);
+    }
+  }
+
+  throw lastError;
+}
+
+async function hasCodeField(page) {
+  return (await page.locator('textarea[name="script_version[code]"]').count()) > 0;
+}
+
+async function waitForCodeField(page, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await hasCodeField(page)) {
+      return true;
+    }
+    await sleep(1000);
+  }
+  return false;
+}
+
+async function ensureNewScriptPage(config, page) {
+  await gotoWithRetries(page, NEW_SCRIPT_URL);
+
+  if (await hasCodeField(page)) {
+    return;
+  }
+
+  writeStatus(config, {
+    state: 'login_required',
+    message: 'Greasy Fork needs a valid session. Log in once in the opened browser window.',
+    url: page.url(),
+  });
+
+  const start = Date.now();
+  while (Date.now() - start < LOGIN_TIMEOUT_MS) {
+    await sleep(1500);
+
+    const currentUrl = page.url();
+    if (!currentUrl.includes('/users/sign_in')) {
+      await gotoWithRetries(page, NEW_SCRIPT_URL).catch(() => {});
+      if (await hasCodeField(page)) {
+        return;
+      }
+    }
+  }
+
+  throw new Error('Timed out waiting for Greasy Fork login.');
+}
+
+function getAdditionalInfo(config) {
+  if (config.additionalInfoPath && fs.existsSync(config.additionalInfoPath)) {
+    return fs.readFileSync(config.additionalInfoPath, 'utf8');
+  }
+
+  return buildAdditionalInfoMarkdown(config.metadata);
+}
+
+async function fillForm(config, page) {
+  const visible = await waitForCodeField(page, 60000);
+  if (!visible) {
+    throw new Error('Timed out waiting for the Greasy Fork new script form.');
+  }
+
+  await page.locator('textarea[name="script_version[code]"]').fill(config.scriptCode);
+
+  const localeSelect = page.locator('select[name="script_version[localized_name_attributes][0][locale]"]');
+  if ((await localeSelect.count()) > 0) {
+    await localeSelect.selectOption('en').catch(() => {});
+  }
+
+  const descriptionField = page.locator('textarea[name="script_version[additional_info]"]');
+  if ((await descriptionField.count()) > 0) {
+    await descriptionField.fill(getAdditionalInfo(config));
+  }
+
+  const markupSelect = page.locator(
+    'select[name*="additional_info_markup"], select[id*="additional-info"][id*="markup"], select[name*="markup_type"]'
+  );
+  if ((await markupSelect.count()) > 0) {
+    const options = await markupSelect.locator('option').evaluateAll((nodes) =>
+      nodes.map((node) => ({ value: node.value, text: node.textContent || '' }))
+    );
+    const markdownOption = options.find(
+      (option) => /markdown/i.test(option.value) || /markdown/i.test(option.text)
+    );
+    if (markdownOption) {
+      await markupSelect.selectOption(markdownOption.value).catch(() => {});
+    }
+  }
+}
+
+async function waitForCommand(config, page) {
+  writeStatus(config, {
+    state: 'ready_to_submit',
+    message: 'The Greasy Fork form is filled and waiting for submit or cancel.',
+    url: page.url(),
+  });
+
+  ensureDir(path.dirname(config.commandPath));
+
+  const start = Date.now();
+  while (Date.now() - start < COMMAND_TIMEOUT_MS) {
+    if (fs.existsSync(config.commandPath)) {
+      const command = fs.readFileSync(config.commandPath, 'utf8').trim().toLowerCase();
+      fs.unlinkSync(config.commandPath);
+
+      if (command === 'submit') {
+        await page.locator('input[type="submit"], button[type="submit"]').first().click();
+        await page.waitForLoadState('domcontentloaded', { timeout: 60000 }).catch(() => {});
+        await saveSessionState(config, page.context());
+        writeStatus(config, {
+          state: 'submitted',
+          message: 'The script was submitted to Greasy Fork.',
+          url: page.url(),
+        });
+        return;
+      }
+
+      if (command === 'cancel') {
+        writeStatus(config, {
+          state: 'cancelled',
+          message: 'Publishing to Greasy Fork was cancelled.',
+          url: page.url(),
+        });
+        return;
+      }
+    }
+
+    await sleep(1000);
+  }
+
+  writeStatus(config, {
+    state: 'timeout',
+    message: 'Timed out waiting for submit or cancel.',
+    url: page.url(),
+  });
+}
+
+async function main() {
+  ensureDir(AUTOMATION_DIR);
+  const config = resolveConfig(parseArgs(process.argv.slice(2)));
+
+  if (fs.existsSync(config.commandPath)) {
+    fs.unlinkSync(config.commandPath);
+  }
+
+  writeStatus(config, {
+    state: 'starting',
+    message: 'Launching the persistent Greasy Fork browser profile.',
+  });
+
+  bootstrapPersistentProfile(config);
+
+  const context = await chromium.launchPersistentContext(config.profileDir, {
+    channel: 'msedge',
+    headless: false,
+    viewport: { width: 1280, height: 900 },
+    args: ['--profile-directory=Default'],
+  });
+
+  try {
+    const page = context.pages()[0] || (await context.newPage());
+    await restoreStoredSession(config, context, page);
+    await ensureNewScriptPage(config, page);
+    await saveSessionState(config, context);
+    await fillForm(config, page);
+    await waitForCommand(config, page);
+  } finally {
+    await context.close();
+  }
+}
+
+main().catch((error) => {
+  let fallbackConfig = {
+    scriptPath: process.argv.slice(2).join(' '),
+    scriptSlug: 'unknown',
+    profileSlug: 'default',
+    commandPath: path.join(AUTOMATION_DIR, 'commands', 'unknown.txt'),
+    statusPath: path.join(AUTOMATION_DIR, 'status', 'unknown.json'),
+  };
+
+  try {
+    fallbackConfig = resolveConfig(parseArgs(process.argv.slice(2)));
+  } catch {
+    // Keep the generic fallback if the arguments themselves were invalid.
+  }
+
+  writeStatus(fallbackConfig, {
+    state: 'error',
+    message: error instanceof Error ? error.message : String(error),
+  });
+
+  process.exit(1);
+});
