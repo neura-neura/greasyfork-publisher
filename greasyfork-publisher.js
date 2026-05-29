@@ -9,6 +9,7 @@ const LEGACY_SESSION_PATH = path.join(LEGACY_AUTOMATION_DIR, 'greasyfork-session
 const NEW_SCRIPT_URL = 'https://greasyfork.org/en/script_versions/new';
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const COMMAND_TIMEOUT_MS = 20 * 60 * 1000;
+const SUBMIT_RESULT_TIMEOUT_MS = 2 * 60 * 1000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -396,7 +397,36 @@ async function fillForm(config, page) {
     throw new Error('Timed out waiting for the Greasy Fork new script form.');
   }
 
-  await page.locator('textarea[name="script_version[code]"]').fill(config.scriptCode);
+  const codeField = page.locator('textarea[name="script_version[code]"]');
+  await codeField.fill(config.scriptCode);
+  await page.evaluate((value) => {
+    const element = document.querySelector('textarea[name="script_version[code]"]');
+    if (!element) {
+      return;
+    }
+
+    element.value = value;
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  }, config.scriptCode);
+
+  const codeState = await codeField.inputValue().catch(() => '');
+  const normalizedCodeState = codeState.replace(/\r\n/g, '\n');
+  const normalizedScriptCode = config.scriptCode.replace(/\r\n/g, '\n');
+  if (!normalizedCodeState.includes('// ==UserScript==') || normalizedCodeState.length < normalizedScriptCode.length) {
+    throw new Error('Userscript code could not be populated completely.');
+  }
+  await page.evaluate(() => {
+    const element = document.querySelector('textarea[name="script_version[code]"]');
+    if (!element) {
+      return;
+    }
+
+    element.selectionStart = 0;
+    element.selectionEnd = 0;
+    element.scrollTop = 0;
+    element.scrollIntoView({ block: 'center' });
+  });
 
   const localeSelect = page.locator('select[name="script_version[localized_name_attributes][0][locale]"]');
   if ((await localeSelect.count()) > 0) {
@@ -544,6 +574,22 @@ async function fillForm(config, page) {
 }
 
 async function clickVisibleSubmit(page) {
+  const mainSubmit = page.locator(
+    [
+      'form[action*="/script_versions"] input[type="submit"][value="Post script"]',
+      'form[action*="/script_versions"] input[type="submit"][value="Update script"]',
+      'form[action*="/script_versions"] button[type="submit"]:has-text("Post script")',
+      'form[action*="/script_versions"] button[type="submit"]:has-text("Update script")',
+    ].join(', ')
+  );
+
+  if ((await mainSubmit.count()) > 0) {
+    const target = mainSubmit.first();
+    await target.scrollIntoViewIfNeeded().catch(() => {});
+    await target.click();
+    return;
+  }
+
   const submitted = await page.evaluate(() => {
     const candidates = Array.from(document.querySelectorAll('input[type="submit"], button[type="submit"]'));
     const visible = candidates.filter((element) => {
@@ -555,7 +601,13 @@ async function clickVisibleSubmit(page) {
     const scored = visible
       .map((element) => {
         const label = (element.textContent || element.getAttribute('value') || element.getAttribute('aria-label') || '').trim();
-        const score = /publish|post|create|save|submit|publicar|guardar|crear/i.test(label) ? 10 : 0;
+        let score = /publish|post|create|save|submit|publicar|guardar|crear/i.test(label) ? 10 : 0;
+        if (/post script|update script/i.test(label)) {
+          score += 100;
+        }
+        if (/localized additional info/i.test(label)) {
+          score -= 100;
+        }
         return { element, label, score };
       })
       .sort((left, right) => right.score - left.score);
@@ -572,6 +624,97 @@ async function clickVisibleSubmit(page) {
   if (!submitted) {
     throw new Error('No visible submit button was found.');
   }
+}
+
+function getPublicScriptUrl(url) {
+  const match = String(url || '').match(
+    /^https:\/\/greasyfork\.org\/(?:[^/]+\/)?scripts\/\d+(?:-[^/?#]+)?/i
+  );
+  return match ? match[0] : null;
+}
+
+async function getSubmitDiagnostics(page) {
+  return page.evaluate(() => {
+    function isVisible(element) {
+      const style = window.getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+    }
+
+    function textFrom(selector) {
+      return Array.from(document.querySelectorAll(selector))
+        .filter(isVisible)
+        .map((element) => (element.innerText || element.textContent || '').trim())
+        .filter(Boolean);
+    }
+
+    return {
+      title: document.title,
+      url: window.location.href,
+      hasCodeField: Boolean(document.querySelector('textarea[name="script_version[code]"]')),
+      errors: textFrom(
+        [
+          '#error_explanation',
+          '#errorExplanation',
+          '.field_with_errors',
+          '.error',
+          '.alert-error',
+          '.alert-danger',
+          '[role="alert"]',
+        ].join(', ')
+      ),
+      notices: textFrom(
+        [
+          '.notice',
+          '.flash',
+          '.alert-success',
+          '.success',
+          '[role="status"]',
+        ].join(', ')
+      ),
+    };
+  });
+}
+
+async function waitForSubmissionResult(page) {
+  const deadline = Date.now() + SUBMIT_RESULT_TIMEOUT_MS;
+  let lastDiagnostics = null;
+
+  while (Date.now() < deadline) {
+    await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+    const url = page.url();
+    const publishedUrl = getPublicScriptUrl(url);
+    const diagnostics = await getSubmitDiagnostics(page).catch(() => null);
+    if (diagnostics) {
+      lastDiagnostics = diagnostics;
+    }
+
+    if (publishedUrl) {
+      return {
+        publishedUrl,
+        diagnostics,
+      };
+    }
+
+    if (diagnostics?.errors?.length) {
+      throw new Error(`Greasy Fork rejected the submission: ${diagnostics.errors.join(' | ')}`);
+    }
+
+    const noticeText = diagnostics?.notices?.join(' ') || '';
+    if (/success|created|posted|published|guardado|creado|publicado/i.test(noticeText)) {
+      return {
+        publishedUrl: url,
+        diagnostics,
+      };
+    }
+
+    await sleep(1000);
+  }
+
+  const details = lastDiagnostics
+    ? ` Last page title: ${lastDiagnostics.title || 'unknown'}. Last URL: ${lastDiagnostics.url || page.url()}.`
+    : ` Last URL: ${page.url()}.`;
+  throw new Error(`Greasy Fork submission was not confirmed within ${SUBMIT_RESULT_TIMEOUT_MS / 1000} seconds.${details}`);
 }
 
 async function waitForCommand(config, page) {
@@ -591,12 +734,14 @@ async function waitForCommand(config, page) {
 
       if (command === 'submit') {
         await clickVisibleSubmit(page);
-        await page.waitForLoadState('domcontentloaded', { timeout: 60000 }).catch(() => {});
+        const result = await waitForSubmissionResult(page);
         await saveSessionState(config, page.context());
         writeStatus(config, {
           state: 'submitted',
-          message: 'The script was submitted to Greasy Fork.',
+          message: 'The script was submitted and Greasy Fork showed a confirmed script page.',
           url: page.url(),
+          publishedUrl: result.publishedUrl,
+          pageTitle: result.diagnostics?.title || '',
         });
         return;
       }
